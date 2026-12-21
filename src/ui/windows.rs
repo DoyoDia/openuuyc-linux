@@ -640,6 +640,11 @@ impl DesktopWindow {
             self.app.0.ui(ui);
             super::controls::show_notices(ui.ctx());
         });
+        super::chrome::finish_pointer_handoff(
+            self.input.egui_input_mut(),
+            &mut self.window_move,
+            &mut self.window_resize,
+        );
         // 收进托盘后窗口不再呈现，但这一趟 UI 照跑，角标跟着走。
         sync_tray(self.tray.as_ref(), controlled);
         let (drawing, platform, mut viewports) = split_output(output);

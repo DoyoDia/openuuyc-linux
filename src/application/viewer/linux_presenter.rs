@@ -24,7 +24,7 @@ use crate::media::decoder::RenderSurface;
 use crate::platform::graphics::VideoPlacement;
 use crate::ui::chrome::{
     WindowMoveState, WindowResizeState, cancel_pointer_operation, configure_dwm_window,
-    resize_regions, set_fullscreen, title_bar_height, title_bar_panel,
+    finish_pointer_handoff, resize_regions, set_fullscreen, title_bar_height, title_bar_panel,
     update_nonmodal_window_resize, window_title_bar,
 };
 use crate::ui::controls::{ViewerCaptionIcon, viewer_caption_button as caption_button};
@@ -208,9 +208,11 @@ fn draw_window_chrome(
         fullscreen: floating,
     } = chrome;
     let ctx = ui.ctx().clone();
-    resize_regions(ui, window, |response, direction| {
+    if !resize_regions(ui, window, |response, direction| {
         update_nonmodal_window_resize(&ctx, window, response, direction, resize_state, None);
-    });
+    }) {
+        resize_state.cancel();
+    }
     let fullscreen = window.fullscreen().is_some();
     floating.sync(fullscreen);
     if let Some(player) = player.as_deref_mut() {
@@ -1205,6 +1207,14 @@ impl ConnectingWindowsRunner {
             }
             crate::ui::controls::show_notices(ui.ctx());
         });
+        if finish_pointer_handoff(
+            shell.input.egui_input_mut(),
+            &mut shell.move_state,
+            &mut shell.resize_state,
+        ) && let DetachedStage::Playing(player) = stage
+        {
+            player.clear_handed_off_left_button();
+        }
         let drawing = window.is_minimized() != Some(true);
         let player = match stage {
             DetachedStage::Playing(player) => Some(&mut **player),
@@ -1403,6 +1413,14 @@ impl ConnectingWindowsRunner {
             }
             crate::ui::controls::show_notices(ui.ctx());
         });
+        if finish_pointer_handoff(
+            shell.input.egui_input_mut(),
+            &mut shell.move_state,
+            &mut shell.resize_state,
+        ) && let Stage::Playing(player) = stage
+        {
+            player.clear_handed_off_left_button();
+        }
         if let Some(compact) = self
             .audio
             .as_mut()
@@ -3378,6 +3396,13 @@ impl Player {
 
     /// The remote refuses input until every key and button held when control
     /// was granted has been released; nothing else reports that on Linux.
+    fn clear_handed_off_left_button(&mut self) {
+        if let Some(bit) = mouse_button(winit::event::MouseButton::Left).map(button_bit) {
+            self.physical_buttons &= !bit;
+            self.confirm_neutral();
+        }
+    }
+
     fn confirm_neutral(&self) {
         let input = self.input();
         if !input.waiting_for_neutral() {

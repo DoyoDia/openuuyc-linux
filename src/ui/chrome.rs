@@ -13,7 +13,8 @@ mod native;
 
 pub(crate) use native::{
     WindowMoveState, WindowResizeState, cancel_pointer_operation, configure_dwm_window,
-    set_fullscreen, update_nonmodal_window_move, update_nonmodal_window_resize,
+    finish_pointer_handoff, set_fullscreen, update_nonmodal_window_move,
+    update_nonmodal_window_resize,
 };
 // Windows positions borderless windows itself and keeps them below the work
 // area's top; X11 and Wayland window managers do that on their own.
@@ -276,8 +277,10 @@ fn title_drag(
     );
     if let Some(state) = move_state {
         update_nonmodal_window_move(ui.ctx(), window, &drag, state);
-    } else if handle_title_drag(window, &drag) {
-        let _ = window.drag_window();
+    } else if handle_title_drag(window, &drag) && window.has_focus() {
+        if window.drag_window().is_ok() {
+            ui.ctx().stop_dragging();
+        }
     }
     drag
 }

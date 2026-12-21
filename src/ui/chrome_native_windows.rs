@@ -32,6 +32,16 @@ pub(crate) fn cancel_pointer_operation(
     }
 }
 
+/// Windows drives moves and resizes locally with `SetCapture` and receives
+/// the matching button release directly, so nothing needs to be synthesised.
+pub(crate) fn finish_pointer_handoff(
+    _input: &mut egui::RawInput,
+    _moving: &mut WindowMoveState,
+    _resizing: &mut WindowResizeState,
+) -> bool {
+    false
+}
+
 pub(crate) fn set_fullscreen(window: &Window, fullscreen: Option<Fullscreen>) {
     // Publish the target before winit synchronously changes styles/bounds.
     // Its undecorated WM_NCCALCSIZE path otherwise clamps an IsZoomed HWND
