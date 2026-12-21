@@ -209,6 +209,11 @@ fn draw_window_chrome(
     } = chrome;
     let ctx = ui.ctx().clone();
     if !resize_regions(ui, window, |response, direction| {
+        if response.drag_started()
+            && let Some(player) = player.as_deref_mut()
+        {
+            player.prepare_wm_drag();
+        }
         update_nonmodal_window_resize(&ctx, window, response, direction, resize_state, None);
     }) {
         resize_state.cancel();
@@ -1213,7 +1218,7 @@ impl ConnectingWindowsRunner {
             &mut shell.resize_state,
         ) && let DetachedStage::Playing(player) = stage
         {
-            player.clear_handed_off_left_button();
+            player.on_wm_drag_started();
         }
         let drawing = window.is_minimized() != Some(true);
         let player = match stage {
@@ -1268,7 +1273,10 @@ impl ConnectingWindowsRunner {
             let forwarded = player.on_window_event(&window, &shell.context, &event, consumed);
             if matches!(
                 event,
-                WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::CursorLeft { .. }
             ) {
                 player.update_shortcuts(&shell.context, &window);
             }
@@ -1419,7 +1427,7 @@ impl ConnectingWindowsRunner {
             &mut shell.resize_state,
         ) && let Stage::Playing(player) = stage
         {
-            player.clear_handed_off_left_button();
+            player.on_wm_drag_started();
         }
         if let Some(compact) = self
             .audio
@@ -1507,10 +1515,14 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             let forwarded = player.on_window_event(&window, &shell.context, &event, consumed);
             if matches!(
                 event,
-                WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+                WindowEvent::KeyboardInput { .. }
+                    | WindowEvent::MouseInput { .. }
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::CursorLeft { .. }
             ) {
                 // A key or click can start or end control (the release
-                // shortcut); the shortcuts follow at once, not a frame later.
+                // shortcut), and cursor enter/leave brackets a WM move/resize;
+                // the shortcuts follow at once, not a frame later.
                 player.update_shortcuts(&shell.context, &window);
             }
             if forwarded && matches!(event, WindowEvent::KeyboardInput { .. }) {
@@ -1795,6 +1807,48 @@ impl Drop for PendingScreen {
     }
 }
 
+/// Lifecycle of a compositor-owned move/resize grab on X11.
+///
+/// While active, the viewer's X11 `XGrabKeyboard` stays released so Mutter/KWin
+/// can grab both pointer and keyboard for `_NET_WM_MOVERESIZE` without failing
+/// with `AlreadyGrabbed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WmDrag {
+    #[default]
+    Idle,
+    /// `_NET_WM_MOVERESIZE` was just sent; ignore buffered `CursorMoved` events
+    /// until `CursorLeft` confirms the WM grab (or the grace window expires).
+    Starting(Instant),
+    /// `CursorLeft` arrived while the WM owns the grab; cleared as soon as the
+    /// pointer or keyboard returns to the window.
+    Grabbed,
+}
+
+impl WmDrag {
+    const START_GRACE: Duration = Duration::from_millis(300);
+
+    fn active(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn on_cursor_left(&mut self) {
+        if matches!(self, Self::Starting(_)) {
+            *self = Self::Grabbed;
+        }
+    }
+
+    fn on_cursor_moved(&mut self, now: Instant) {
+        match *self {
+            Self::Idle => {}
+            Self::Grabbed => *self = Self::Idle,
+            Self::Starting(since) if now.saturating_duration_since(since) >= Self::START_GRACE => {
+                *self = Self::Idle;
+            }
+            Self::Starting(_) => {}
+        }
+    }
+}
+
 /// The playing half of the window: video, input forwarding and the menus.
 struct Player {
     /// Reloads shortcut settings changed in the control center while playing.
@@ -1871,6 +1925,12 @@ struct Player {
     local_input_blocked: bool,
     /// 指针上一帧是否落在全屏浮动栏上。
     chrome_hovered: bool,
+    /// Left button was pressed on local window chrome (title bar / border), so
+    /// the X11 keyboard grab stands down before `_NET_WM_MOVERESIZE` fires.
+    chrome_pointer_down: bool,
+    /// Tracks an in-flight window-manager move/resize grab so X11 does not
+    /// re-take `XGrabKeyboard` until the user drops the window.
+    wm_drag: WmDrag,
     /// Sub-pixel motion carried between raw events.
     motion_remainder: [f64; 2],
     /// Report rate per physical mouse, for the high polling-rate notice.
@@ -1985,6 +2045,8 @@ impl Player {
             focused: window.has_focus(),
             local_input_blocked: false,
             chrome_hovered: false,
+            chrome_pointer_down: false,
+            wm_drag: WmDrag::Idle,
             motion_remainder: [0.0, 0.0],
             polling: Default::default(),
             polling_origin: Instant::now(),
@@ -2014,8 +2076,9 @@ impl Player {
             has_video: self.video_size.is_some(),
         };
         let intercepts = super::input_gate::intercepts_shortcuts(input, self.intercept_shortcuts);
+        let wm_grab_busy = self.chrome_pointer_down || self.wm_drag.active();
         if let Some(shortcuts) = self.shortcuts.as_mut() {
-            shortcuts.update(gate, context, intercepts);
+            shortcuts.update(gate, context, intercepts, wm_grab_busy);
         }
     }
 
@@ -3394,6 +3457,24 @@ impl Player {
         }
     }
 
+    /// Releases an active X11 keyboard grab before asking the window manager
+    /// to move or resize this window (`_NET_WM_MOVERESIZE`).
+    fn prepare_wm_drag(&mut self) {
+        if let Some(shortcuts) = self.shortcuts.as_mut() {
+            shortcuts.release_x11_grab();
+        }
+    }
+
+    /// Records that a window move/resize was handed to the compositor, keeping
+    /// X11's keyboard grab released until the WM finishes and clearing the
+    /// swallowed primary button release from neutral tracking.
+    fn on_wm_drag_started(&mut self) {
+        self.chrome_pointer_down = false;
+        self.wm_drag = WmDrag::Starting(Instant::now());
+        self.prepare_wm_drag();
+        self.clear_handed_off_left_button();
+    }
+
     /// The remote refuses input until every key and button held when control
     /// was granted has been released; nothing else reports that on Linux.
     fn clear_handed_off_left_button(&mut self) {
@@ -3454,6 +3535,8 @@ impl Player {
     fn on_focus_changed(&mut self, window: &Arc<Window>, focused: bool) {
         self.focused = focused;
         if !focused {
+            self.chrome_pointer_down = false;
+            self.wm_drag = WmDrag::Idle;
             self.gamepad.pause();
         }
         if !focused && self.control().drag_drop().handoff_pending() {
@@ -3534,6 +3617,9 @@ impl Player {
                 is_synthetic,
                 ..
             } => {
+                if !*is_synthetic {
+                    self.wm_drag = WmDrag::Idle;
+                }
                 // Focus changes can synthesize presses for keys already held
                 // outside this window. Track them for neutral detection only.
                 let down = event.state == ElementState::Pressed;
@@ -3597,7 +3683,12 @@ impl Player {
                 }
                 accepted
             }
+            WindowEvent::CursorEntered { .. } => {
+                self.wm_drag = WmDrag::Idle;
+                false
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                self.wm_drag.on_cursor_moved(Instant::now());
                 self.last_position = Some(*position);
                 self.pointer_in_video = self.hit_video(context, *position);
                 if dragging || self.reverse_drag(window, context, *position) {
@@ -3607,11 +3698,13 @@ impl Player {
                 false
             }
             WindowEvent::CursorLeft { .. } => {
+                self.wm_drag.on_cursor_left();
                 self.pointer_in_video = false;
                 self.last_position = None;
                 false
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                self.wm_drag = WmDrag::Idle;
                 if let Some(bit) = mouse_button(*button).map(button_bit) {
                     if *state == ElementState::Pressed {
                         self.physical_buttons |= bit;
@@ -3621,6 +3714,9 @@ impl Player {
                     self.confirm_neutral();
                 }
                 let pressed = *state == ElementState::Pressed;
+                if !pressed && *button == winit::event::MouseButton::Left {
+                    self.chrome_pointer_down = false;
+                }
                 let Some(code) = mouse_button(*button) else {
                     return false;
                 };
@@ -3637,6 +3733,13 @@ impl Player {
                 // layers the user is looking at, decides instead; a widget
                 // already dragging keeps the pointer.
                 self.pointer_in_video = self.pointer_on_video(context);
+                if !self.pointer_in_video && *button == winit::event::MouseButton::Left {
+                    // Release X11's keyboard grab immediately on title-bar /
+                    // chrome press so Mutter/KWin can grab pointer+keyboard if
+                    // this press becomes a window move or resize.
+                    self.chrome_pointer_down = true;
+                    self.prepare_wm_drag();
+                }
                 let ui_dragging = context.dragged_id().is_some();
                 tracing::debug!(target: "openuuyc::viewer::input",
                     ?button, pressed,
@@ -4741,5 +4844,33 @@ mod screen_tests {
         assert!(!screen_mapped(&[screen(0, 0, 0)], 1, track, binding));
         // Same track, different screen type.
         assert!(!screen_mapped(&[screen(1, 1, 1)], 1, track, binding));
+    }
+
+    #[test]
+    fn wm_drag_ignores_buffered_motion_until_grab_ends() {
+        let start = Instant::now();
+        let mut drag = WmDrag::Starting(start);
+        assert!(drag.active());
+
+        // Buffered motion events arriving before Mutter takes the grab must
+        // not end the suppression early.
+        drag.on_cursor_moved(start + Duration::from_millis(50));
+        assert_eq!(drag, WmDrag::Starting(start));
+
+        // CursorLeft confirms the WM grab; the next CursorMoved arrives only
+        // after the user releases the mouse button and Mutter ungrabs.
+        drag.on_cursor_left();
+        assert_eq!(drag, WmDrag::Grabbed);
+        assert!(drag.active());
+
+        drag.on_cursor_moved(start + Duration::from_millis(80));
+        assert_eq!(drag, WmDrag::Idle);
+        assert!(!drag.active());
+
+        // If CursorLeft never arrives (WM refused the move), the grace window
+        // expires and motion clears it.
+        let mut refused = WmDrag::Starting(start);
+        refused.on_cursor_moved(start + WmDrag::START_GRACE);
+        assert_eq!(refused, WmDrag::Idle);
     }
 }

@@ -65,6 +65,7 @@ impl Shortcuts {
         gate: super::input_gate::InputGate,
         context: &egui::Context,
         intercepts: bool,
+        wm_grab_busy: bool,
     ) {
         match self {
             // The compositor scopes an inhibitor to the focused surface, so it
@@ -74,8 +75,20 @@ impl Shortcuts {
                 inhibitor.set_active(intercepts && gate.holds_unless_unfocused(context))
             }
             // An X11 grab takes the keyboard from every window, so it follows
-            // the full gate and is gone the moment focus leaves this window.
-            Self::X11(grab) => grab.set_active(intercepts && gate.holds(context)),
+            // the full gate and stands down while the WM needs its own
+            // pointer+keyboard grab for `_NET_WM_MOVERESIZE`.
+            Self::X11(grab) => grab.set_active(intercepts && !wm_grab_busy && gate.holds(context)),
+        }
+    }
+
+    /// Synchronously drops an active X11 keyboard grab on winit's connection
+    /// before `_NET_WM_MOVERESIZE` is sent, so Mutter/KWin can take its move or
+    /// resize grab without failing with `AlreadyGrabbed`. Wayland's shortcut
+    /// inhibitor does not conflict with `xdg_toplevel.move/resize` and is left
+    /// alone so GNOME does not re-prompt.
+    pub(super) fn release_x11_grab(&mut self) {
+        if let Self::X11(grab) = self {
+            grab.set_active(false);
         }
     }
 }
